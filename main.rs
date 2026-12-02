@@ -1,13 +1,295 @@
 // StratIQ for Windows: a window onto https://stratiq.win.
-// The page gets no access to this PC (no Tauri APIs are enabled for it), and the Riot API key never ships in the app:
-// it stays on the StratIQ server. Only StratIQ and Riot sign-in pages open inside the window; every other link opens
-// in your normal browser.
+// The Riot API key never ships in the app. Only StratIQ and Riot sign-in pages open inside the window; every other link
+// opens in your normal browser.
+// The one thing the app does on this PC is the match collector below, and only after it is switched on in the app:
+// it saves the match report of games played here and hands the saved file to the StratIQ page. The page can ask for
+// three things, by "opening" an address the app catches before it goes anywhere: collector on, collector off, and
+// "got that match". The page has no other access to this PC (no Tauri APIs are enabled for it).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::{Arc, Mutex};
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
 const START_URL: &str = "https://stratiq.win/app";
+const DESKTOP_PATH: &str = "/__desktop/collector/";
+
+#[allow(dead_code)]
+mod collector {
+// ── Match collector ──
+// Saves the match report of games played on this PC, the same way the StratIQ logger script does:
+//   1. read the Riot Client lockfile (the local port and password the client wrote for this session)
+//   2. ask the client on this PC (127.0.0.1) for the signed-in player's session tokens
+//   3. read VALORANT's own log for the region, the client version and the match IDs the game itself already asked for
+//   4. download each of those match reports once, from the same Riot address the game used
+//   5. save it, untouched, as SavedLogs/<match id>.json
+// It never asks Riot for a list of matches, never touches the game's memory or files, and changes nothing.
+// The tokens stay in this process: they are sent to 127.0.0.1 and to pd.<region>.a.pvp.net and nowhere else, and are never written to disk.
+// Uses only the standard library; the two web requests go through the curl.exe that ships with Windows.
+use std::collections::HashSet;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+// the platform header the game sends
+const CLIENT_PLATFORM: &str = "eyJwbGF0Zm9ybVR5cGUiOiJQQyIsInBsYXRmb3JtT1MiOiJXaW5kb3dzIiwicGxhdGZvcm1PU1ZlcnNpb24iOiIxMC4wLjE5MDQyLjEuMjU2LjY0Yml0IiwicGxhdGZvcm1DaGlwc2V0IjoiVW5rbm93biJ9";
+const MAX_MATCH_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LOG_READ: u64 = 64 * 1024 * 1024;
+
+fn is_id_char(b: u8) -> bool { b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-' }
+fn is_match_id(s: &str) -> bool { s.len() == 36 && s.bytes().all(is_id_char) }
+
+fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() || from > hay.len() - needle.len() { return None; }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+fn take_while(hay: &[u8], from: usize, ok: fn(u8) -> bool) -> &[u8] {
+    let mut end = from;
+    while end < hay.len() && ok(hay[end]) { end += 1; }
+    &hay[from..end]
+}
+fn text(b: &[u8]) -> String { String::from_utf8_lossy(b).into_owned() }
+
+/// Match IDs the game asked for: /match-details/v1/matches/<id>
+pub fn find_match_ids(log: &[u8]) -> Vec<String> {
+    let key = b"/match-details/v1/matches/";
+    let (mut out, mut at) = (Vec::new(), 0);
+    while let Some(i) = find(log, key, at) {
+        let id = text(take_while(log, i + key.len(), is_id_char));
+        if is_match_id(&id) && !out.contains(&id) { out.push(id); }
+        at = i + key.len();
+    }
+    out
+}
+/// The region, from https://pd.<region>.a.pvp.net/match-details
+pub fn find_region(log: &[u8]) -> Option<String> {
+    let (key, tail) = (b"https://pd.", b".a.pvp.net/match-details");
+    let (mut at, mut last) = (0, None);
+    while let Some(i) = find(log, key, at) {
+        let start = i + key.len();
+        let r = take_while(log, start, |b| b.is_ascii_lowercase() || b.is_ascii_digit());
+        if !r.is_empty() && r.len() <= 12 && log[start + r.len()..].starts_with(tail) { last = Some(text(r)); }
+        at = start;
+    }
+    last
+}
+fn digits_after(log: &[u8], key: &[u8]) -> Option<String> {
+    let i = find(log, key, 0)? + key.len();
+    let sp = take_while(log, i, |b| b == b' ' || b == b'\t').len();
+    let d = take_while(log, i + sp, |b| b.is_ascii_digit());
+    if d.is_empty() || d.len() > 12 { None } else { Some(text(d)) }
+}
+/// The three parts of the client version: release-<n>, the build number and the changelist
+pub fn find_version_parts(log: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
+    let release = find(log, b"release-", 0).and_then(|i| {
+        let v = take_while(log, i + 8, |b| b.is_ascii_digit() || b == b'.');
+        let v = text(v); let v = v.trim_end_matches('.');
+        if v.is_empty() || v.len() > 12 { None } else { Some(format!("release-{}", v)) }
+    });
+    (release, digits_after(log, b"Build version:"), digits_after(log, b"Changelist:"))
+}
+
+/// A string value from a small, flat JSON reply ("key":"value"). Values with escapes are refused.
+fn json_str(body: &str, key: &str) -> Option<String> {
+    let k = format!("\"{}\"", key);
+    let mut at = body.find(&k)? + k.len();
+    let rest = body[at..].trim_start();
+    at += body[at..].len() - rest.len();
+    if !rest.starts_with(':') { return None; }
+    let rest2 = rest[1..].trim_start();
+    if !rest2.starts_with('"') { return None; }
+    let v = &rest2[1..];
+    let end = v.find('"')?;
+    let v = &v[..end];
+    let _ = at;
+    if v.is_empty() || v.contains('\\') { None } else { Some(v.to_string()) }
+}
+fn token_safe(s: &str) -> bool { !s.is_empty() && s.len() < 8192 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'=' | b'+' | b'/')) }
+
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn curl_path() -> PathBuf {
+    #[cfg(windows)]
+    { PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into())).join("System32").join("curl.exe") }   // the copy that ships with Windows, by full path
+    #[cfg(not(windows))]
+    { PathBuf::from("curl") }
+}
+/// One GET through curl. The request (address, headers) is passed on standard input, so tokens never show up in a command line.
+fn curl_get(url: &str, lines: &[String], insecure: bool) -> Option<(u16, Vec<u8>)> {
+    let mut cfg = format!("url = \"{}\"\nsilent\nproto = \"=https\"\nmax-time = 20\nmax-filesize = {}\nwrite-out = \"\\n%{{http_code}}\"\n", url, MAX_MATCH_BYTES);
+    if insecure { cfg.push_str("insecure\n"); }
+    for l in lines { cfg.push_str(l); cfg.push('\n'); }
+    let mut cmd = Command::new(curl_path());
+    cmd.args(["-q", "-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }       // no console window
+    let mut child = cmd.spawn().ok()?;
+    let wrote = child.stdin.take().map(|mut i| i.write_all(cfg.as_bytes()).is_ok()).unwrap_or(false);
+    let out = child.wait_with_output().ok()?;
+    if !wrote { return None; }
+    let body = out.stdout;
+    let cut = body.iter().rposition(|&b| b == b'\n')?;
+    let code: u16 = std::str::from_utf8(&body[cut + 1..]).ok()?.trim().parse().ok()?;
+    if code == 0 { return None; }
+    Some((code, body[..cut].to_vec()))
+}
+
+pub struct Paths { pub lockfile: PathBuf, pub log: PathBuf }
+pub fn game_paths() -> Option<Paths> {
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(Paths { lockfile: base.join("Riot Games").join("Riot Client").join("Config").join("lockfile"), log: base.join("VALORANT").join("Saved").join("Logs").join("ShooterGame.log") })
+}
+
+struct Tokens { access: String, entitlement: String, subject: String }
+/// Steps 1 and 2: the lockfile is "name:pid:port:password:protocol"; the client on this PC hands out the session tokens.
+fn session_tokens(lockfile: &Path) -> Result<Tokens, &'static str> {
+    let raw = fs::read_to_string(lockfile).map_err(|_| "no-client")?;
+    let parts: Vec<&str> = raw.trim().split(':').collect();
+    if parts.len() < 5 { return Err("no-client"); }
+    let (port, password) = (parts[2], parts[3]);
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) || !token_safe(password) { return Err("no-client"); }
+    let (code, body) = curl_get(&format!("https://127.0.0.1:{}/entitlements/v1/token", port), &[format!("user = \"riot:{}\"", password)], true).ok_or("no-client")?;
+    if code != 200 { return Err("not-signed-in"); }
+    let body = text(&body);
+    let (access, entitlement) = (json_str(&body, "accessToken").ok_or("not-signed-in")?, json_str(&body, "token").ok_or("not-signed-in")?);
+    if !token_safe(&access) || !token_safe(&entitlement) { return Err("not-signed-in"); }
+    let subject = json_str(&body, "subject").filter(|s| is_match_id(s)).unwrap_or_default();
+    Ok(Tokens { access, entitlement, subject })
+}
+
+struct Job { id: String, tries: u32, next: Instant }
+pub struct Collector {
+    dir: PathBuf, pos: u64, carry: Vec<u8>, started: bool,
+    region: Option<String>, release: Option<String>, build: Option<String>, changelist: Option<String>,
+    queue: Vec<Job>, known: HashSet<String>, sent: HashSet<String>, pub saved: usize,
+}
+impl Collector {
+    /// `dir` is the app's own data folder: SavedLogs/ and two small lists live there.
+    pub fn new(dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(dir.join("SavedLogs"));
+        let sent = fs::read_to_string(dir.join("sent.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
+        Collector { dir, pos: 0, carry: Vec::new(), started: false, region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: HashSet::new(), sent, saved: 0 }
+    }
+    fn file_of(&self, id: &str) -> PathBuf { self.dir.join("SavedLogs").join(format!("{}.json", id)) }
+
+    /// Step 3: read what the game has added to its log since the last look.
+    fn read_log(&mut self, log: &Path) -> Result<(), &'static str> {
+        let mut f = fs::File::open(log).map_err(|_| "no-game")?;
+        let size = f.metadata().map_err(|_| "no-game")?.len();
+        if size < self.pos || !self.started { self.pos = 0; self.carry.clear(); self.started = true; }       // a new game session starts a new log
+        if size == self.pos { return Ok(()); }
+        let want = (size - self.pos).min(MAX_LOG_READ);
+        f.seek(SeekFrom::Start(self.pos)).map_err(|_| "no-game")?;
+        let mut buf = Vec::with_capacity(want as usize);
+        f.take(want).read_to_end(&mut buf).map_err(|_| "no-game")?;
+        self.pos += buf.len() as u64;
+        if buf.contains(&0) { buf.retain(|&b| b != 0); }                    // a log saved as UTF-16 reads as plain text once the padding bytes are dropped
+        let mut chunk = std::mem::take(&mut self.carry);
+        chunk.extend_from_slice(&buf);
+        if let Some(r) = find_region(&chunk) { self.region = Some(r); }
+        let (rel, build, cl) = find_version_parts(&chunk);
+        if self.release.is_none() { self.release = rel; }
+        if self.build.is_none() { self.build = build; }
+        if self.changelist.is_none() { self.changelist = cl; }
+        for id in find_match_ids(&chunk) {
+            if self.known.insert(id.clone()) && !self.file_of(&id).exists() { self.queue.push(Job { id, tries: 0, next: Instant::now() }); }
+        }
+        let keep = chunk.len().min(200);                                    // an address cut in half by the read is finished on the next one
+        self.carry = chunk[chunk.len() - keep..].to_vec();
+        Ok(())
+    }
+
+    /// One look at the log and at most one download. Returns a short status word for the app to show.
+    pub fn poll(&mut self) -> &'static str {
+        let paths = match game_paths() { Some(p) => p, None => return "no-game" };
+        if let Err(e) = self.read_log(&paths.log) { return e; }
+        let now = Instant::now();
+        let i = match self.queue.iter().position(|j| j.next <= now) { Some(i) => i, None => return if self.queue.is_empty() { "watching" } else { "waiting" } };
+        let (region, version) = match (&self.region, &self.release, &self.build, &self.changelist) {
+            (Some(r), Some(rel), Some(b), Some(c)) => (r.clone(), format!("{}-shipping-{}-{}", rel, b, c)),
+            _ => return "waiting",
+        };
+        let tokens = match session_tokens(&paths.lockfile) { Ok(t) => t, Err(e) => { self.queue[i].next = now + Duration::from_secs(20); return e; } };
+        let id = self.queue[i].id.clone();
+        let (url, insecure) = (format!("https://pd.{}.a.pvp.net/match-details/v1/matches/{}", region, id), false);
+        let headers = [
+            format!("header = \"Authorization: Bearer {}\"", tokens.access),
+            format!("header = \"X-Riot-Entitlements-JWT: {}\"", tokens.entitlement),
+            format!("header = \"X-Riot-ClientVersion: {}\"", version),
+            format!("header = \"X-Riot-ClientPlatform: {}\"", CLIENT_PLATFORM),
+        ];
+        let got = curl_get(&url, &headers, insecure);
+        let job = &mut self.queue[i];
+        job.tries += 1;
+        let (wait, limit) = match &got {
+            Some((200, body)) if body.len() > 200 && body.first() == Some(&b'{') && find(body, b"\"matchInfo\"", 0).is_some() => {
+                // step 5: save under the match's own ID, exactly as it arrived
+                let head = text(&body[..body.len().min(4096)]);
+                let canon = json_str(&head, "matchId").filter(|s| is_match_id(s)).unwrap_or_else(|| id.clone());
+                let file = self.file_of(&canon);
+                if !file.exists() && fs::write(&file, body).is_err() { return "cant-save"; }
+                if !tokens.subject.is_empty() {
+                    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("by.txt")) { let _ = writeln!(f, "{} {}", canon, tokens.subject); }
+                }
+                self.known.insert(canon);
+                self.queue.remove(i);
+                self.saved += 1;
+                return "saved";
+            }
+            Some((404, _)) => (5, 12),                    // the report isn't ready the moment a game ends
+            Some((429, _)) => (60, 6),
+            Some((400, _)) | Some((401, _)) | Some((403, _)) => (30, 4),
+            _ => (15, 6),
+        };
+        if job.tries >= limit { self.queue.remove(i); return "gave-up"; }
+        job.next = now + Duration::from_secs(wait);
+        "waiting"
+    }
+
+    /// The oldest saved match the site hasn't confirmed yet: (match ID, the file as saved, the player who was signed in on this PC).
+    pub fn next_unsent(&self) -> Option<(String, Vec<u8>, String)> {
+        let mut files: Vec<(std::time::SystemTime, String)> = fs::read_dir(self.dir.join("SavedLogs")).ok()?.flatten().filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".json")?.to_string();
+            if !is_match_id(&id) || self.sent.contains(&id) { return None; }
+            Some((e.metadata().ok()?.modified().ok()?, id))
+        }).collect();
+        files.sort();
+        let id = files.into_iter().next()?.1;
+        let body = fs::read(self.file_of(&id)).ok()?;
+        if body.len() > MAX_MATCH_BYTES { return None; }
+        let by = fs::read_to_string(self.dir.join("by.txt")).unwrap_or_default().lines().rev()
+            .find_map(|l| l.strip_prefix(id.as_str()).map(|r| r.trim().to_string())).filter(|s| is_match_id(s)).unwrap_or_default();
+        Some((id, body, by))
+    }
+    /// The site has the match (or has no use for it): don't offer it again. The saved file stays.
+    pub fn ack(&mut self, id: &str) {
+        if !is_match_id(id) || !self.sent.insert(id.to_string()) { return; }
+        if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("sent.txt")) { let _ = writeln!(f, "{}", id); }
+    }
+}
+
+/// The on/off choice, kept in the app's data folder. Off until the person turns it on.
+pub fn is_on(dir: &Path) -> bool { fs::read_to_string(dir.join("collector.txt")).map(|s| s.trim() == "on").unwrap_or(false) }
+pub fn set_on(dir: &Path, on: bool) { let _ = fs::create_dir_all(dir); let _ = fs::write(dir.join("collector.txt"), if on { "on" } else { "off" }); }
+}
+
+fn on_stratiq(url: &Url) -> bool {
+    url.scheme() == "https" && matches!(url.host_str(), Some("stratiq.win") | Some("www.stratiq.win"))
+}
 
 fn allowed_inside(url: &Url) -> bool {
     match url.scheme() {
@@ -23,6 +305,14 @@ fn allowed_inside(url: &Url) -> bool {
     }
 }
 
+/// What the StratIQ page asked the app for: "on", "off" or "ack/<match id>".
+fn desktop_request(url: &Url) -> Option<String> {
+    if !on_stratiq(url) {
+        return None;
+    }
+    url.path().strip_prefix(DESKTOP_PATH).map(|s| s.to_string())
+}
+
 fn main() {
     tauri::Builder::default()
         // opening StratIQ again just brings the open window to the front
@@ -36,12 +326,30 @@ fn main() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let handle = app.handle().clone();
+            let data_dir = app.path().app_config_dir().unwrap_or_else(|_| std::env::temp_dir().join("StratIQ"));
+            let acks: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+            let (dir_nav, acks_nav) = (data_dir.clone(), acks.clone());
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(START_URL.parse().expect("valid start URL")))
                 .title("StratIQ")
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1024.0, 680.0)
                 .center()
+                .initialization_script("window.__STRATIQ_DESKTOP__ = { collector: 1 };")
                 .on_navigation(move |url| {
+                    if let Some(req) = desktop_request(url) {
+                        match req.as_str() {
+                            "on" => collector::set_on(&dir_nav, true),
+                            "off" => collector::set_on(&dir_nav, false),
+                            other => {
+                                if let Some(id) = other.strip_prefix("ack/") {
+                                    if let Ok(mut list) = acks_nav.lock() {
+                                        list.push(id.to_string());
+                                    }
+                                }
+                            }
+                        }
+                        return false; // handled here: the window stays on the page it was on
+                    }
                     if allowed_inside(url) {
                         return true;
                     }
@@ -51,6 +359,44 @@ fn main() {
                     false
                 })
                 .build()?;
+
+            // the collector: every few seconds, and only while it is switched on
+            let (handle_bg, dir_bg, acks_bg) = (app.handle().clone(), data_dir, acks);
+            std::thread::spawn(move || {
+                let mut col = collector::Collector::new(dir_bg.clone());
+                let mut offered: Option<(String, std::time::Instant)> = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(3));
+                    let on = collector::is_on(&dir_bg);
+                    if let Ok(mut list) = acks_bg.lock() {
+                        for id in list.drain(..) {
+                            col.ack(&id);
+                            if offered.as_ref().map(|o| o.0 == id).unwrap_or(false) {
+                                offered = None;
+                            }
+                        }
+                    }
+                    let status = if on { col.poll() } else { "off" };
+                    let Some(win) = handle_bg.get_webview_window("main") else { continue };
+                    if !win.url().map(|u| on_stratiq(&u)).unwrap_or(false) {
+                        continue; // only ever talk to the StratIQ page
+                    }
+                    let state = format!("window.stratiqDesktop&&window.stratiqDesktop.state({{on:{},status:'{}',saved:{}}})", on, status, col.saved);
+                    let _ = win.eval(state.as_str());
+                    if !on || offered.as_ref().map(|o| o.1.elapsed().as_secs() < 120).unwrap_or(false) {
+                        continue; // one saved match at a time; offered again if the page hasn't confirmed it after two minutes
+                    }
+                    if let Some((id, body, by)) = col.next_unsent() {
+                        let b64 = collector::base64(&body);
+                        let total = (b64.len() + 199_999) / 200_000;
+                        for (i, part) in b64.as_bytes().chunks(200_000).enumerate() {
+                            let js = format!("window.stratiqDesktop&&window.stratiqDesktop.part('{}',{},{},'{}','{}')", id, i, total, by, std::str::from_utf8(part).unwrap_or(""));
+                            let _ = win.eval(js.as_str());
+                        }
+                        offered = Some((id, std::time::Instant::now()));
+                    }
+                }
+            });
             Ok(())
         })
         .run(tauri::generate_context!())
