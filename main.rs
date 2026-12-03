@@ -1,7 +1,8 @@
 // StratIQ for Windows: a window onto https://stratiq.win.
 // The Riot API key never ships in the app. Only StratIQ and Riot sign-in pages open inside the window; every other link
 // opens in your normal browser.
-// The one thing the app does on this PC is the match collector below, and only after it is switched on in the app:
+// The app keeps itself up to date (signed updates from its own GitHub releases).
+// The one other thing it does on this PC is the match collector below, and only after it is switched on in the app:
 // it saves the match report of games played here and hands the saved file to the StratIQ page. The page can ask for
 // three things, by "opening" an address the app catches before it goes anywhere: collector on, collector off, and
 // "got that match". The page has no other access to this PC (no Tauri APIs are enabled for it).
@@ -10,6 +11,7 @@
 use std::sync::{Arc, Mutex};
 use tauri::{Manager, Url, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 const START_URL: &str = "https://stratiq.win/app";
 const DESKTOP_PATH: &str = "/__desktop/collector/";
@@ -313,6 +315,11 @@ fn desktop_request(url: &Url) -> Option<String> {
     url.path().strip_prefix(DESKTOP_PATH).map(|s| s.to_string())
 }
 
+// waits on a plain thread, so no extra async library is needed
+async fn tokio_sleep(d: std::time::Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(d)).await;
+}
+
 fn main() {
     tauri::Builder::default()
         // opening StratIQ again just brings the open window to the front
@@ -324,6 +331,7 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = app.path().app_config_dir().unwrap_or_else(|_| std::env::temp_dir().join("StratIQ"));
@@ -395,6 +403,22 @@ fn main() {
                         }
                         offered = Some((id, std::time::Instant::now()));
                     }
+                }
+            });
+
+            // Auto-update: look for a newer StratIQ app when it opens and every few hours after. Updates are signed;
+            // anything not signed with the StratIQ key is refused. A found update installs itself and the app restarts.
+            let updater_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    if let Ok(updater) = updater_handle.updater() {
+                        if let Ok(Some(update)) = updater.check().await {
+                            if update.download_and_install(|_, _| {}, || {}).await.is_ok() {
+                                updater_handle.restart();
+                            }
+                        }
+                    }
+                    tokio_sleep(std::time::Duration::from_secs(4 * 3600)).await;
                 }
             });
             Ok(())
