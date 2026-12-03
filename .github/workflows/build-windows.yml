@@ -10,10 +10,11 @@ permissions:
 
 concurrency:
   group: windows-build
-  cancel-in-progress: true
+  cancel-in-progress: false   # a build that has started always finishes, so a release is never left half-published
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'   # releases are only ever built from main
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -89,7 +90,10 @@ jobs:
           $v = "1.0.${{ github.run_number }}"
           $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
           $sigFile = "$($exe.FullName).sig"
-          if (-not (Test-Path $sigFile)) { Write-Host "::warning::No signature file - this build won't auto-update"; exit 0 }
+          if (-not (Test-Path $sigFile)) {
+            if ('${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}' -eq 'true') { Write-Host "::error::The installer was not signed, so publishing it would stop auto-update for everyone. Check the two TAURI_SIGNING secrets."; exit 1 }
+            Write-Host "::warning::No signature file - this build won't auto-update"; exit 0
+          }
           $url = "https://github.com/${{ github.repository }}/releases/download/v$v/$($exe.Name -replace ' ', '.')"
           $entry = @{ signature = (Get-Content $sigFile -Raw).Trim(); url = $url }
           @{ version = $v; notes = "StratIQ $v"; pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
