@@ -15,6 +15,8 @@ use tauri_plugin_updater::UpdaterExt;
 
 const START_URL: &str = "https://stratiq.win/app";
 const DESKTOP_PATH: &str = "/__desktop/collector/";
+// true while the page showing in the window is a StratIQ page: only then are its requests to the app honoured
+static ON_STRATIQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true); // the window opens on StratIQ
 
 #[allow(dead_code)]
 mod collector {
@@ -60,7 +62,7 @@ pub fn find_match_ids(log: &[u8]) -> Vec<String> {
     let (mut out, mut at) = (Vec::new(), 0);
     while let Some(i) = find(log, key, at) {
         let id = text(take_while(log, i + key.len(), is_id_char));
-        if is_match_id(&id) && !out.contains(&id) { out.push(id); }
+        if is_match_id(&id) && out.len() < 500 && out.last() != Some(&id) { out.push(id); }
         at = i + key.len();
     }
     out
@@ -72,7 +74,7 @@ pub fn find_region(log: &[u8]) -> Option<String> {
     while let Some(i) = find(log, key, at) {
         let start = i + key.len();
         let r = take_while(log, start, |b| b.is_ascii_lowercase() || b.is_ascii_digit());
-        if !r.is_empty() && r.len() <= 12 && log[start + r.len()..].starts_with(tail) { last = Some(text(r)); }
+        if matches!(r, b"na" | b"eu" | b"ap" | b"kr" | b"latam" | b"br" | b"pbe") && log[start + r.len()..].starts_with(tail) { last = Some(text(r)); }
         at = start;
     }
     last
@@ -81,15 +83,18 @@ fn digits_after(log: &[u8], key: &[u8]) -> Option<String> {
     let i = find(log, key, 0)? + key.len();
     let sp = take_while(log, i, |b| b == b' ' || b == b'\t').len();
     let d = take_while(log, i + sp, |b| b.is_ascii_digit());
+    if i + sp + d.len() >= log.len() { return None; }               // the number may be cut off by the end of this read: wait for the rest
     if d.is_empty() || d.len() > 12 { None } else { Some(text(d)) }
 }
 /// The three parts of the client version: release-<n>, the build number and the changelist
 pub fn find_version_parts(log: &[u8]) -> (Option<String>, Option<String>, Option<String>) {
-    let release = find(log, b"release-", 0).and_then(|i| {
-        let v = take_while(log, i + 8, |b| b.is_ascii_digit() || b == b'.');
-        let v = text(v); let v = v.trim_end_matches('.');
-        if v.is_empty() || v.len() > 12 { None } else { Some(format!("release-{}", v)) }
-    });
+    let (mut release, mut at) = (None, 0);
+    while let Some(i) = find(log, b"release-", at) {
+        let raw = take_while(log, i + 8, |b| b.is_ascii_digit() || b == b'.');
+        let v = text(raw); let v = v.trim_end_matches('.');
+        if i + 8 + raw.len() < log.len() && !v.is_empty() && v.len() <= 12 { release = Some(format!("release-{}", v)); break; }
+        at = i + 8;
+    }
     (release, digits_after(log, b"Build version:"), digits_after(log, b"Changelist:"))
 }
 
@@ -133,6 +138,7 @@ fn curl_path() -> PathBuf {
 fn curl_get(url: &str, lines: &[String], insecure: bool) -> Option<(u16, Vec<u8>)> {
     let mut cfg = format!("url = \"{}\"\nsilent\nproto = \"=https\"\nmax-time = 20\nmax-filesize = {}\nwrite-out = \"\\n%{{http_code}}\"\n", url, MAX_MATCH_BYTES);
     if insecure { cfg.push_str("insecure\n"); }
+    if url.starts_with("https://127.0.0.1:") { cfg.push_str("noproxy = \"*\"\n"); }
     for l in lines { cfg.push_str(l); cfg.push('\n'); }
     let mut cmd = Command::new(curl_path());
     cmd.args(["-q", "-K", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -141,7 +147,7 @@ fn curl_get(url: &str, lines: &[String], insecure: bool) -> Option<(u16, Vec<u8>
     let mut child = cmd.spawn().ok()?;
     let wrote = child.stdin.take().map(|mut i| i.write_all(cfg.as_bytes()).is_ok()).unwrap_or(false);
     let out = child.wait_with_output().ok()?;
-    if !wrote { return None; }
+    if !wrote || !out.status.success() || out.stdout.len() > MAX_MATCH_BYTES + 64 { return None; }      // timed out, cut off or too large: no answer
     let body = out.stdout;
     let cut = body.iter().rposition(|&b| b == b'\n')?;
     let code: u16 = std::str::from_utf8(&body[cut + 1..]).ok()?.trim().parse().ok()?;
@@ -174,7 +180,7 @@ fn session_tokens(lockfile: &Path) -> Result<Tokens, &'static str> {
 
 struct Job { id: String, tries: u32, next: Instant }
 pub struct Collector {
-    dir: PathBuf, pos: u64, carry: Vec<u8>, started: bool,
+    dir: PathBuf, pos: u64, carry: Vec<u8>, started: bool, head: Vec<u8>,
     region: Option<String>, release: Option<String>, build: Option<String>, changelist: Option<String>,
     queue: Vec<Job>, known: HashSet<String>, sent: HashSet<String>, pub saved: usize,
 }
@@ -183,7 +189,7 @@ impl Collector {
     pub fn new(dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(dir.join("SavedLogs"));
         let sent = fs::read_to_string(dir.join("sent.txt")).unwrap_or_default().lines().filter(|l| is_match_id(l)).map(String::from).collect();
-        Collector { dir, pos: 0, carry: Vec::new(), started: false, region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: HashSet::new(), sent, saved: 0 }
+        Collector { dir, pos: 0, carry: Vec::new(), started: false, head: Vec::new(), region: None, release: None, build: None, changelist: None, queue: Vec::new(), known: HashSet::new(), sent, saved: 0 }
     }
     fn file_of(&self, id: &str) -> PathBuf { self.dir.join("SavedLogs").join(format!("{}.json", id)) }
 
@@ -191,7 +197,13 @@ impl Collector {
     fn read_log(&mut self, log: &Path) -> Result<(), &'static str> {
         let mut f = fs::File::open(log).map_err(|_| "no-game")?;
         let size = f.metadata().map_err(|_| "no-game")?.len();
-        if size < self.pos || !self.started { self.pos = 0; self.carry.clear(); self.started = true; }       // a new game session starts a new log
+        let mut head = [0u8; 96]; let got = f.read(&mut head).unwrap_or(0); let head = head[..got].to_vec();
+        let fresh = size < self.pos || !self.started || (!self.head.is_empty() && !head.starts_with(&self.head[..self.head.len().min(head.len()).min(48)]));
+        if fresh {                                                           // a new game session starts a new log, maybe after a patch
+            self.pos = 0; self.carry.clear(); self.started = true;
+            self.release = None; self.build = None; self.changelist = None;
+        }
+        if self.head.len() < 48 || fresh { self.head = head; }
         if size == self.pos { return Ok(()); }
         let want = (size - self.pos).min(MAX_LOG_READ);
         f.seek(SeekFrom::Start(self.pos)).map_err(|_| "no-game")?;
@@ -207,7 +219,7 @@ impl Collector {
         if self.build.is_none() { self.build = build; }
         if self.changelist.is_none() { self.changelist = cl; }
         for id in find_match_ids(&chunk) {
-            if self.known.insert(id.clone()) && !self.file_of(&id).exists() { self.queue.push(Job { id, tries: 0, next: Instant::now() }); }
+            if self.queue.len() < 200 && self.known.insert(id.clone()) && !self.file_of(&id).exists() { self.queue.push(Job { id, tries: 0, next: Instant::now() }); }
         }
         let keep = chunk.len().min(200);                                    // an address cut in half by the read is finished on the next one
         self.carry = chunk[chunk.len() - keep..].to_vec();
@@ -234,15 +246,21 @@ impl Collector {
             format!("header = \"X-Riot-ClientPlatform: {}\"", CLIENT_PLATFORM),
         ];
         let got = curl_get(&url, &headers, insecure);
-        let job = &mut self.queue[i];
-        job.tries += 1;
+        self.queue[i].tries += 1;
         let (wait, limit) = match &got {
-            Some((200, body)) if body.len() > 200 && body.first() == Some(&b'{') && find(body, b"\"matchInfo\"", 0).is_some() => {
+            Some((200, body)) if body.len() > 200 && body.first() == Some(&b'{') && body.iter().rev().find(|b| !b.is_ascii_whitespace()) == Some(&b'}') && find(body, b"\"matchInfo\"", 0).is_some() => {
                 // step 5: save under the match's own ID, exactly as it arrived
                 let head = text(&body[..body.len().min(4096)]);
                 let canon = json_str(&head, "matchId").filter(|s| is_match_id(s)).unwrap_or_else(|| id.clone());
                 let file = self.file_of(&canon);
-                if !file.exists() && fs::write(&file, body).is_err() { return "cant-save"; }
+                if !file.exists() {
+                    let tmp = self.dir.join("SavedLogs").join(format!("{}.part", canon));
+                    if fs::write(&tmp, body).is_err() || fs::rename(&tmp, &file).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                        if self.queue[i].tries >= 4 { let gone = self.queue.remove(i); self.known.remove(&gone.id); } else { self.queue[i].next = now + Duration::from_secs(30); }
+                        return "cant-save";
+                    }
+                }
                 if !tokens.subject.is_empty() {
                     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(self.dir.join("by.txt")) { let _ = writeln!(f, "{} {}", canon, tokens.subject); }
                 }
@@ -256,8 +274,8 @@ impl Collector {
             Some((400, _)) | Some((401, _)) | Some((403, _)) => (30, 4),
             _ => (15, 6),
         };
-        if job.tries >= limit { self.queue.remove(i); return "gave-up"; }
-        job.next = now + Duration::from_secs(wait);
+        if self.queue[i].tries >= limit { let gone = self.queue.remove(i); self.known.remove(&gone.id); return "gave-up"; }      // tried again if the game asks for it in a later session
+        self.queue[i].next = now + Duration::from_secs(wait);
         "waiting"
     }
 
@@ -267,7 +285,9 @@ impl Collector {
             let name = e.file_name().into_string().ok()?;
             let id = name.strip_suffix(".json")?.to_string();
             if !is_match_id(&id) || self.sent.contains(&id) { return None; }
-            Some((e.metadata().ok()?.modified().ok()?, id))
+            let meta = e.metadata().ok()?;
+            if meta.len() == 0 || meta.len() > MAX_MATCH_BYTES as u64 { return None; }
+            Some((meta.modified().ok()?, id))
         }).collect();
         files.sort();
         let id = files.into_iter().next()?.1;
@@ -290,19 +310,17 @@ pub fn set_on(dir: &Path, on: bool) { let _ = fs::create_dir_all(dir); let _ = f
 }
 
 fn on_stratiq(url: &Url) -> bool {
-    url.scheme() == "https" && matches!(url.host_str(), Some("stratiq.win") | Some("www.stratiq.win"))
+    url.scheme() == "https" && url.port().is_none() && url.username().is_empty() && url.password().is_none()
+        && matches!(url.host_str(), Some("stratiq.win") | Some("www.stratiq.win"))
 }
 
 fn allowed_inside(url: &Url) -> bool {
     match url.scheme() {
         "https" => {
             let host = url.host_str().unwrap_or("");
-            host == "stratiq.win"
-                || host == "www.stratiq.win"
-                || host == "riotgames.com"
-                || host.ends_with(".riotgames.com") // Riot sign-in (RSO)
+            on_stratiq(url) || (url.port().is_none() && (host == "riotgames.com" || host.ends_with(".riotgames.com"))) // Riot sign-in (RSO)
         }
-        "about" | "data" | "blob" => true, // blank pages and in-page downloads
+        "about" | "blob" => true, // blank pages and in-page downloads
         _ => false,
     }
 }
@@ -342,16 +360,21 @@ fn main() {
                 .inner_size(1440.0, 900.0)
                 .min_inner_size(1024.0, 680.0)
                 .center()
-                .initialization_script("window.__STRATIQ_DESKTOP__ = { collector: 1 };")
+                .initialization_script("if (location.origin === 'https://stratiq.win' || location.origin === 'https://www.stratiq.win') window.__STRATIQ_DESKTOP__ = { collector: 1 };")
                 .on_navigation(move |url| {
                     if let Some(req) = desktop_request(url) {
+                        if !ON_STRATIQ.load(std::sync::atomic::Ordering::Relaxed) {
+                            return false; // asked for by a page that isn't StratIQ: ignored
+                        }
                         match req.as_str() {
                             "on" => collector::set_on(&dir_nav, true),
                             "off" => collector::set_on(&dir_nav, false),
                             other => {
                                 if let Some(id) = other.strip_prefix("ack/") {
                                     if let Ok(mut list) = acks_nav.lock() {
-                                        list.push(id.to_string());
+                                        if list.len() < 16 {
+                                            list.push(id.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -359,6 +382,9 @@ fn main() {
                         return false; // handled here: the window stays on the page it was on
                     }
                     if allowed_inside(url) {
+                        if url.scheme() == "https" {
+                            ON_STRATIQ.store(on_stratiq(url), std::sync::atomic::Ordering::Relaxed);
+                        }
                         return true;
                     }
                     if url.scheme() == "https" || url.scheme() == "http" || url.scheme() == "mailto" {
@@ -378,8 +404,8 @@ fn main() {
                     let on = collector::is_on(&dir_bg);
                     if let Ok(mut list) = acks_bg.lock() {
                         for id in list.drain(..) {
-                            col.ack(&id);
                             if offered.as_ref().map(|o| o.0 == id).unwrap_or(false) {
+                                col.ack(&id);
                                 offered = None;
                             }
                         }
@@ -398,6 +424,9 @@ fn main() {
                         let b64 = collector::base64(&body);
                         let total = (b64.len() + 199_999) / 200_000;
                         for (i, part) in b64.as_bytes().chunks(200_000).enumerate() {
+                            if !win.url().map(|u| on_stratiq(&u)).unwrap_or(false) {
+                                break; // the window moved to another page part-way: stop, and offer again later
+                            }
                             let js = format!("window.stratiqDesktop&&window.stratiqDesktop.part('{}',{},{},'{}','{}')", id, i, total, by, std::str::from_utf8(part).unwrap_or(""));
                             let _ = win.eval(js.as_str());
                         }
