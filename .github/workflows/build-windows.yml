@@ -21,6 +21,8 @@ jobs:
       # Files uploaded through GitHub's website all land in one folder; put them where Tauri expects them
       - name: Arrange files
         shell: pwsh
+        env:
+          HAS_UPDATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           $map = [ordered]@{
             'Cargo.toml'      = 'src-tauri/Cargo.toml'
@@ -51,6 +53,12 @@ jobs:
               Write-Host "::warning::$file is not in the repo (check the exact file name) - building without it"
             }
           }
+          # every build gets a higher version number, so installed apps know there's an update
+          $c.version = "1.0.$env:GITHUB_RUN_NUMBER"
+          if ($env:HAS_UPDATE_KEY -ne 'true') {
+            $c.bundle.PSObject.Properties.Remove('createUpdaterArtifacts')
+            Write-Host "::warning::TAURI_SIGNING_PRIVATE_KEY secret is missing - building without auto-update files"
+          }
           $c | ConvertTo-Json -Depth 20 | Set-Content $conf -Encoding utf8
           Get-Content $conf
           Get-ChildItem -Recurse -File src-tauri, dist | Select-Object -ExpandProperty FullName
@@ -69,7 +77,24 @@ jobs:
         run: npx --yes @tauri-apps/cli@2 icon app-icon.png
 
       - name: Build the installer
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: npx --yes @tauri-apps/cli@2 build
+
+      # latest.json tells installed apps which version is newest, where to download it, and its signature
+      - name: Write the update file
+        shell: pwsh
+        run: |
+          $v = "1.0.${{ github.run_number }}"
+          $exe = Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe | Select-Object -First 1
+          $sigFile = "$($exe.FullName).sig"
+          if (-not (Test-Path $sigFile)) { Write-Host "::warning::No signature file - this build won't auto-update"; exit 0 }
+          $url = "https://github.com/${{ github.repository }}/releases/download/v$v/$($exe.Name -replace ' ', '.')"
+          $entry = @{ signature = (Get-Content $sigFile -Raw).Trim(); url = $url }
+          @{ version = $v; notes = "StratIQ $v"; pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+             platforms = @{ 'windows-x86_64' = $entry; 'windows-x86_64-nsis' = $entry } } | ConvertTo-Json -Depth 5 | Set-Content latest.json -Encoding utf8
+          Get-Content latest.json
 
       - name: Save the installer
         uses: actions/upload-artifact@v4
@@ -82,4 +107,7 @@ jobs:
         with:
           tag_name: v1.0.${{ github.run_number }}
           name: StratIQ for Windows (build ${{ github.run_number }})
-          files: src-tauri/target/release/bundle/nsis/*.exe
+          files: |
+            src-tauri/target/release/bundle/nsis/*.exe
+            src-tauri/target/release/bundle/nsis/*.exe.sig
+            latest.json
