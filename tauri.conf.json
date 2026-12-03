@@ -41,7 +41,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJBRjg3NkRGMzYxNDc4MkYKUldRdmVCUTIzM2I0S3RmQklvMTBUQ2tEc1dpSnRwSHN6NXdvS2VuS3J2cDZRRzM2K0NNTmxHRWoK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI1MzdFRDREN0VGNTgyOTQKUldTVWd2VitUZTAzdFQya3h2WDJvbXd3ajgvSkNscjFONm84SXQzWmwwTWNlb1kwakE2WnJwRloK",
       "endpoints": [
         "https://github.com/pthecandy/stratiq-desktop/releases/latest/download/latest.json"
       ],
